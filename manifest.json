@@ -1,26 +1,27 @@
 {
   "manifest_version": 3,
   "name": "Brain-Sync",
-  "version": "0.0.1",
-  "description": "Local-first semantic web clipper",
-  "permissions": ["storage", "activeTab", "scripting", "contextMenus", "tabs"],
-  "host_permissions": ["<all_urls>"],
+  "version": "1.0.0",
+  "description": "Local-first semantic web clipper with offline AI embeddings",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"
-  },
-  "action": {
-    "default_popup": "popup.html",
-    "default_title": "Brain-Sync"
-  },
-  "commands": {
-    "brainsync-clip-active": {
-      "suggested_key": {
-        "default": "Ctrl+Shift+Y",
-        "mac": "Command+Shift+Y"
-      },
-      "description": "Clip active tab into Brain-Sync"
-    }
   },
   "content_scripts": [
     {
@@ -31,7 +32,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["*.wasm", "wasm/*", "models/*", "vendor/*"],
+      "resources": ["wasm/*"],
       "matches": ["<all_urls>"]
     }
   ]
