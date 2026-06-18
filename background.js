@@ -1,46 +1,104 @@
-import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.0';
-
-let model_thing = null;
 let embedding_pipeline = null;
 
-const { openDB, addClip, getAllClips } = await import('./db.js');
+let vector_db_ref = null;
 
-await openDB();
+const DB_NAME = 'brain_sync_db';
+const STORE_NAME = 'clips';
+
+async function initDB() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, 1);
+
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      vector_db_ref = request.result;
+      resolve(vector_db_ref);
+    };
+
+    request.onupgradeneeded = (event) => {
+      const db = event.target.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      }
+    };
+  });
+}
+
+async function dbAdd(clip) {
+  return new Promise((resolve, reject) => {
+    const tx = vector_db_ref.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.add(clip);
+    req.onsuccess = () => resolve(clip.id);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function dbGetAll() {
+  return new Promise((resolve, reject) => {
+    const tx = vector_db_ref.transaction(STORE_NAME, 'readonly');
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.getAll();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+await initDB();
 console.log('BACKGROUND SERVICE WORKER STARTED');
 
-env.allowLocalModels = false;
-env.useBrowserCache = true;
+let transformers = null;
 
-const wasmPaths = {
-  'onnxruntime.wasm': chrome.runtime.getURL('wasm/onnxruntime.wasm'),
-  'onnxruntime-memory.wasm': chrome.runtime.getURL('wasm/onnxruntime-memory.wasm')
-};
+async function loadTransformers() {
+  if (transformers) return transformers;
 
-env.backends = env.backends || {};
-env.backends.onnx = env.backends.onnx || {};
-env.backends.onnx.wasm = env.backends.onnx.wasm || {};
-env.backends.onnx.wasm.wasmPaths = wasmPaths;
+  console.log('LOADING TRANSFORMERS.JS...');
 
-console.log('WASM PATHS CONFIGURED:', wasmPaths);
+  try {
+    const onnxWasm = chrome.runtime.getURL('wasm/onnxruntime.wasm');
+
+    console.log('WASM URL:', onnxWasm);
+
+    const { pipeline, env } = await import('./transformers.module.js');
+
+    env.allowLocalModels = false;
+    env.useBrowserCache = true;
+
+    if (!env.backends) env.backends = {};
+    if (!env.backends.onnx) env.backends.onnx = {};
+    if (!env.backends.onnx.wasm) env.backends.onnx.wasm = {};
+
+    env.backends.onnx.wasm.wasmPaths = {
+      'onnxruntime.wasm': onnxWasm,
+      'onnxruntime-memory.wasm': chrome.runtime.getURL('wasm/onnxruntime-memory.wasm')
+    };
+
+    console.log('ENV CONFIGURED');
+    transformers = { pipeline, env };
+    return transformers;
+
+  } catch (err) {
+    console.error('TRANSFORMERS LOAD FAILED:', err);
+    throw err;
+  }
+}
 
 async function loadModel() {
   if (embedding_pipeline) return embedding_pipeline;
 
   console.log('LOADING EMBEDDING MODEL...');
-  try {
-    embedding_pipeline = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');
-    console.log('MODEL LOADED SUCCESSFULLY');
-    return embedding_pipeline;
-  } catch (err) {
-    console.error('MODEL LOAD FAILED:', err);
-    throw err;
-  }
+
+  const { pipeline } = await loadTransformers();
+  embedding_pipeline = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');
+
+  console.log('MODEL READY');
+  return embedding_pipeline;
 }
 
 async function generateEmbedding(text) {
   const extractor = await loadModel();
 
-  console.log('GENERATING EMBEDDING FOR TEXT LENGTH:', text.length);
+  console.log('GENERATING EMBEDDING, TEXT LEN:', text.length);
 
   const result = await extractor(text, {
     pooling: 'mean',
@@ -48,14 +106,15 @@ async function generateEmbedding(text) {
   });
 
   const embedding = result.tolist()[0];
-  console.log('EMBEDDING DIMENSIONS:', embedding.length);
+  console.log('EMBEDDING SIZE:', embedding.length);
 
   return embedding;
 }
 
 function cosineSimilarity(vecA, vecB) {
+
   if (vecA.length !== vecB.length) {
-    console.error('VECTOR LENGTH MISMATCH:', vecA.length, vecB.length);
+    console.error('VECTOR LENGTH MISMATCH');
     return 0;
   }
 
@@ -73,41 +132,37 @@ function cosineSimilarity(vecA, vecB) {
   normB = Math.sqrt(normB);
 
   if (normA === 0 || normB === 0) {
-    console.error('ZERO NORM DETECTED');
+    console.error('ZERO NORM - BAD VECTOR');
     return 0;
   }
 
   const sim_score = dotProduct / (normA * normB);
-  console.log('COSINE SIMILARITY:', sim_score);
+  console.log('COSINE SCORE:', sim_score);
 
   return sim_score;
 }
 
 chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
-  console.log('BG GOT MESSAGE:', message.action);
+  console.log('BG MESSAGE:', message.action);
 
   if (message.action === 'clipAndEmbed') {
     try {
       const { data } = message;
-      console.log('PROCESSING PAGE:', data.url, 'CHUNKS:', data.chunks.length);
+      console.log('CLIP AND EMBED:', data.url, 'CHUNKS:', data.chunks.length);
 
-      const allEmbeddings = [];
+      const embeddings = [];
 
       for (let i = 0; i < data.chunks.length; i++) {
-        const chunk = data.chunks[i];
-        console.log('EMBEDDING CHUNK', i + 1, 'OF', data.chunks.length);
+        console.log('PROCESSING CHUNK', i + 1, 'OF', data.chunks.length);
 
-        const embedding = await generateEmbedding(chunk);
-        allEmbeddings.push(embedding);
+        const emb = await generateEmbedding(data.chunks[i]);
+        embeddings.push(emb);
 
-        const progress = Math.round(((i + 1) / data.chunks.length) * 100);
-        chrome.runtime.sendMessage({
-          action: 'embeddingProgress',
-          progress
-        }).catch(() => {});
+        const pct = Math.round(((i + 1) / data.chunks.length) * 100);
+        chrome.runtime.sendMessage({ action: 'embeddingProgress', progress: pct }).catch(() => {});
       }
 
-      console.log('ALL CHUNKS EMBEDDED, SAVING TO DB');
+      console.log('SAVING TO INDEXEDDB');
 
       for (let i = 0; i < data.chunks.length; i++) {
         const clip = {
@@ -115,18 +170,18 @@ chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
           url: data.url,
           title: data.title,
           text_chunk: data.chunks[i],
-          embedding: new Float32Array(allEmbeddings[i]),
+          embedding: new Float32Array(embeddings[i]),
           timestamp: data.timestamp || Date.now()
         };
 
-        await addClip(clip);
+        await dbAdd(clip);
         console.log('SAVED CHUNK', i + 1);
       }
 
       sendResponse({ success: true, chunksSaved: data.chunks.length });
 
     } catch (err) {
-      console.error('CLIP AND EMBED FAILED:', err);
+      console.error('CLIP/EMBED ERROR:', err);
       sendResponse({ success: false, error: err.message });
     }
   }
@@ -134,25 +189,25 @@ chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
   if (message.action === 'search') {
     try {
       const { query } = message;
-      console.log('SEARCHING FOR:', query);
+      console.log('SEARCH QUERY:', query);
 
-      const queryEmbedding = await generateEmbedding(query);
-      const allClips = await getAllClips();
+      const queryEmb = await generateEmbedding(query);
+      const allClips = await dbGetAll();
 
-      console.log('COMPARING AGAINST', allClips.length, 'CLIPS');
+      console.log('COMPARING WITH', allClips.length, 'CLIPS');
 
-      const scoredClips = allClips.map(clip => {
-        const storedEmbedding = Array.from(clip.embedding);
-        const score = cosineSimilarity(queryEmbedding, storedEmbedding);
+      const scored = allClips.map(clip => {
+        const stored = Array.from(clip.embedding);
+        const score = cosineSimilarity(queryEmb, stored);
         return { ...clip, score };
       });
 
-      scoredClips.sort((a, b) => b.score - a.score);
+      scored.sort((a, b) => b.score - a.score);
 
-      const topResults = scoredClips.slice(0, 3);
-      console.log('TOP RESULTS:', topResults.length);
+      const top3 = scored.slice(0, 3);
+      console.log('TOP 3 RESULTS');
 
-      sendResponse(topResults);
+      sendResponse(top3);
 
     } catch (err) {
       console.error('SEARCH FAILED:', err);
@@ -162,10 +217,10 @@ chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
 
   if (message.action === 'getAllClips') {
     try {
-      const clips = await getAllClips();
+      const clips = await dbGetAll();
       sendResponse(clips);
     } catch (err) {
-      console.error('GET ALL CLIPS FAILED:', err);
+      console.error('GET CLIPS FAILED:', err);
       sendResponse([]);
     }
   }
@@ -181,30 +236,30 @@ chrome.contextMenus.create({
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === 'brainSyncClip') {
-    console.log('CONTEXT MENU CLICL:', tab.url);
+    console.log('CONTEXT MENU CLP:', tab.url);
 
     try {
       const response = await chrome.tabs.sendMessage(tab.id, { action: 'clipPage' });
 
       if (response.success) {
-        const embedding = await generateEmbedding(response.data.fullText);
+        const emb = await generateEmbedding(response.data.fullText);
 
         const clip = {
           id: `${response.data.url}-${Date.now()}`,
           url: response.data.url,
           title: response.data.title,
           text_chunk: response.data.fullText.substring(0, 2000),
-          embedding: new Float32Array(embedding),
+          embedding: new Float32Array(emb),
           timestamp: Date.now()
         };
 
-        await addClip(clip);
+        await dbAdd(clip);
         console.log('CONTEXT MENU CLIP SAVED');
       }
     } catch (err) {
-      console.error('CONTEXT MENU CLIP FAILED:', err);
+      console.error('CONTEXT MENU ERROR:', err);
     }
   }
 });
 
-console.log('BACKGROUND SERVICE WORKER INITIALIZED');
+console.log('SERVICE WORKER READY');
